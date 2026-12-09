@@ -1,0 +1,66 @@
+# lx-music-hub：免编译直拉版（适合绿联 UGOS 面板或尚未开启公开 GHCR 镜像时直接启动）
+# 用法：docker compose -f docker-compose.zero-build.yml up -d
+
+services:
+  gateway:
+    image: nginx:alpine
+    container_name: lx-gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-9528}:80"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - lxserver
+      - musicdl-api
+
+  lxserver:
+    image: xcq0607/lxserver:latest
+    container_name: lx-sync-server
+    restart: unless-stopped
+    volumes:
+      - ${LX_DATA_DIR:-./data}:/server/data
+      - ${LX_CACHE_DIR:-./cache}:/server/cache
+      - ${LX_MUSIC_DIR:-./music}:/server/music
+    environment:
+      NODE_ENV: production
+
+  musicdl-api:
+    image: python:3.11-slim
+    container_name: musicdl-lx-api
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python", "/app/run.py"]
+    volumes:
+      - ./musicdl-api:/app
+      - musicdl_venv:/opt/venv
+    environment:
+      TZ: "Asia/Shanghai"
+      PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+      UPGRADE_MUSICDL: "${UPGRADE_MUSICDL:-false}"
+      API_KEY: "${API_KEY:-change-me-to-a-strong-random-key}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      ENABLE_FALLBACK: "${ENABLE_FALLBACK:-true}"
+      SEARCH_SIZE_PER_SOURCE: "${SEARCH_SIZE_PER_SOURCE:-2}"
+      HEDGE_DELAY_SECONDS: "${HEDGE_DELAY_SECONDS:-3.5}"
+      PRIMARY_TIMEOUT_SECONDS: "${PRIMARY_TIMEOUT_SECONDS:-8}"
+      REQUEST_TIMEOUT_SECONDS: "${REQUEST_TIMEOUT_SECONDS:-28}"
+      CACHE_TTL_SECONDS: "${CACHE_TTL_SECONDS:-300}"
+      MAX_WORKERS: "${MAX_WORKERS:-8}"
+      FALLBACK_CLIENTS: "${FALLBACK_CLIENTS:-QQMusicClient,KuwoMusicClient,MiguMusicClient,TuneHubMusicClient,BodianMusicClient,MyFreeMP3MusicClient,GDStudioMusicClient,SodaMusicClient,GequbaoMusicClient,FangpiMusicClient,NeteaseMusicClient,KugouMusicClient,QianqianMusicClient}"
+      COOKIE_WY: "${COOKIE_WY:-}"
+      COOKIE_TX: "${COOKIE_TX:-}"
+      COOKIE_KW: "${COOKIE_KW:-}"
+      COOKIE_KG: "${COOKIE_KG:-}"
+      COOKIE_MG: "${COOKIE_MG:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9528/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 5
+
+volumes:
+  musicdl_venv:
