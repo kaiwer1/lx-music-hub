@@ -82,6 +82,10 @@ class Settings:
 
     api_key: str = ""
     public_base_url: str = ""
+    data_dir: str = "/data"
+    local_music_dir: str = "/local-music"
+    enable_local_library: bool = True
+    enable_musicdl_fallback: bool = True
     enable_fallback: bool = True
     search_size_per_source: int = 2
     cache_ttl_seconds: int = 300
@@ -134,6 +138,10 @@ def load_settings() -> Settings:
     return Settings(
         api_key=os.getenv("API_KEY", "").strip(),
         public_base_url=os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/"),
+        data_dir=os.getenv("DATA_DIR", "/data").strip() or "/data",
+        local_music_dir=os.getenv("LOCAL_MUSIC_DIR", "/local-music").strip() or "/local-music",
+        enable_local_library=_parse_bool(os.getenv("ENABLE_LOCAL_LIBRARY"), True),
+        enable_musicdl_fallback=_parse_bool(os.getenv("ENABLE_MUSICDL_FALLBACK"), True),
         enable_fallback=_parse_bool(os.getenv("ENABLE_FALLBACK"), True),
         search_size_per_source=_parse_int(os.getenv("SEARCH_SIZE_PER_SOURCE"), 2, min_val=1, max_val=15),
         cache_ttl_seconds=_parse_int(os.getenv("CACHE_TTL_SECONDS"), 300, min_val=0, max_val=86400),

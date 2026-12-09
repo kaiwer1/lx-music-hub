@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 data/
+musicdl-data/
 cache/
 music/
 **/__pycache__/

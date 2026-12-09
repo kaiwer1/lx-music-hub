@@ -33,9 +33,15 @@ services:
     command: ["python", "/app/run.py"]
     volumes:
       - ./musicdl-api:/app
+      - ${MUSICDL_DATA_DIR:-./musicdl-data}:/data
+      - ${LX_MUSIC_DIR:-./music}:/local-music
       - musicdl_venv:/opt/venv
     environment:
       TZ: "Asia/Shanghai"
+      DATA_DIR: "/data"
+      LOCAL_MUSIC_DIR: "/local-music"
+      ENABLE_LOCAL_LIBRARY: "${ENABLE_LOCAL_LIBRARY:-true}"
+      ENABLE_MUSICDL_FALLBACK: "${ENABLE_MUSICDL_FALLBACK:-true}"
       PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
       UPGRADE_MUSICDL: "${UPGRADE_MUSICDL:-false}"
       API_KEY: "${API_KEY:-change-me-to-a-strong-random-key}"

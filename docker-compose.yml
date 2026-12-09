@@ -40,8 +40,15 @@ services:
     image: ghcr.io/kaiwer1/lx-music-hub-api:latest
     container_name: musicdl-lx-api
     restart: unless-stopped
+    volumes:
+      - ${MUSICDL_DATA_DIR:-./musicdl-data}:/data
+      - ${LX_MUSIC_DIR:-./music}:/local-music
     environment:
       TZ: "Asia/Shanghai"
+      DATA_DIR: "/data"
+      LOCAL_MUSIC_DIR: "/local-music"
+      ENABLE_LOCAL_LIBRARY: "${ENABLE_LOCAL_LIBRARY:-true}"
+      ENABLE_MUSICDL_FALLBACK: "${ENABLE_MUSICDL_FALLBACK:-true}"
       API_KEY: "${API_KEY:-change-me-to-a-strong-random-key}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
       ENABLE_FALLBACK: "${ENABLE_FALLBACK:-true}"

@@ -1,27 +1,27 @@
-"""Resolver wrapping CharlesPikachu/musicdl with TTL caching, dedup, and fallback."""
+"""Unified resolution pipeline orchestrating overrides, local library, self-owned plugins, custom HTTP sources, and toggleable musicdl fallback."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
 import concurrent.futures
-import inspect
 import logging
+from pathlib import Path
 import threading
 import time
 from typing import Any, Optional
 
-from .config import LX_SOURCE_CLIENT_MAP, Settings
-from .matcher import (
-    build_clean_search_keyword,
-    extract_candidate,
-    parse_duration_seconds,
-    pick_best_candidate,
-)
+from .config import Settings
+from .matcher import build_clean_search_keyword
+from .providers.base import BaseProvider, ProviderResult, TrackQuery
+from .providers.custom_http import CustomHttpProvider
+from .providers.kuwo import KuwoDirectProvider
+from .providers.local_library import LocalLibraryProvider, build_media_url, resolve_safe_media_path
+from .providers.migu import MiguDirectProvider
+from .providers.musicdl_fallback import MusicDLFallbackProvider
+from .store import StateStore
 
 logger = logging.getLogger(__name__)
-
-HIGH_CONFIDENCE_SCORE = 0.78
 
 
 class TTLCache:
@@ -59,12 +59,17 @@ class TTLCache:
             while len(self._data) > self.max_items:
                 self._data.popitem(last=False)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
 
-class MusicDLResolver:
-    """Resolves playable audio URLs using CharlesPikachu/musicdl with cross-platform fallback."""
 
-    def __init__(self, settings: Settings) -> None:
+class PipelineResolver:
+    """Orchestrates overrides, self-owned providers, custom HTTP sources, and optional musicdl fallback."""
+
+    def __init__(self, settings: Settings, store: Optional[StateStore] = None) -> None:
         self.settings = settings
+        self.store = store or StateStore(settings)
         self.cache = TTLCache(
             ttl_seconds=settings.cache_ttl_seconds,
             max_items=settings.cache_max_items,
@@ -72,140 +77,112 @@ class MusicDLResolver:
         self._inflight_lock = asyncio.Lock()
         self._inflight: dict[tuple[Any, ...], asyncio.Future[dict[str, Any]]] = {}
 
-        self._musicdl_mod: Any = None
-        self._musicdl_version: str = "unknown"
-        self._registered_clients: list[str] = []
-        self._load_musicdl_metadata()
+        self.local_provider = LocalLibraryProvider(settings.local_music_dir)
+        self.kuwo_provider = KuwoDirectProvider(proxies=settings.proxies, min_score=settings.min_match_score)
+        self.migu_provider = MiguDirectProvider(proxies=settings.proxies, min_score=settings.min_match_score)
+        self.musicdl_provider = MusicDLFallbackProvider(settings, self.store)
+
+        self._builtin_map: dict[str, BaseProvider] = {
+            "local_library": self.local_provider,
+            "kuwo_direct": self.kuwo_provider,
+            "migu_direct": self.migu_provider,
+            "musicdl_fallback": self.musicdl_provider,
+        }
 
     @property
     def available_clients(self) -> list[str]:
-        return list(self._registered_clients)
+        return self.musicdl_provider.available_clients
 
     @property
     def musicdl_version(self) -> str:
-        return self._musicdl_version
+        return self.musicdl_provider.musicdl_version
 
-    def _load_musicdl_metadata(self) -> None:
-        try:
-            import musicdl as pkg  # type: ignore
-            from musicdl import musicdl as musicdl_mod  # type: ignore
+    def invalidate_cache(self) -> None:
+        self.cache.clear()
+        self.local_provider.invalidate_cache()
 
-            self._musicdl_mod = musicdl_mod
-            self._musicdl_version = getattr(pkg, "__version__", "installed")
-        except Exception as exc:
-            logger.warning("Failed to import musicdl package: %s", exc)
-            return
+    def _ordered_providers(self, lx_source: str, *, allow_fallback: bool) -> list[BaseProvider]:
+        """Build ordered list of enabled providers: native-platform providers first, then cross-platform fallbacks."""
+        provider_cfg = self.store.get_providers()
+        native_entries: list[tuple[int, int, BaseProvider]] = []
+        fallback_entries: list[tuple[int, int, BaseProvider]] = []
+        idx = 0
 
-        try:
-            from musicdl.modules import MusicClientBuilder  # type: ignore
+        # Built-in providers
+        for pid, provider in self._builtin_map.items():
+            cfg = provider_cfg.get(pid, {})
+            if not cfg.get("enabled", True):
+                continue
+            prio = int(cfg.get("priority", 50))
+            if pid == "local_library":
+                native_entries.append((prio, idx, provider))
+            elif pid == "kuwo_direct":
+                if lx_source == "kw":
+                    native_entries.append((prio, idx, provider))
+                elif allow_fallback:
+                    fallback_entries.append((prio, idx, provider))
+            elif pid == "migu_direct":
+                if lx_source == "mg":
+                    native_entries.append((prio, idx, provider))
+                elif allow_fallback:
+                    fallback_entries.append((prio, idx, provider))
+            elif pid == "musicdl_fallback":
+                native_entries.append((prio, idx, provider))
+            idx += 1
 
-            registered = getattr(MusicClientBuilder, "REGISTERED_MODULES", {})
-            if isinstance(registered, dict):
-                self._registered_clients = list(registered.keys())
-        except Exception as exc:
-            logger.warning("Could not inspect MusicClientBuilder.REGISTERED_MODULES: %s", exc)
+        # User-configured HTTP providers
+        for custom_cfg in self.store.get_custom_providers():
+            if not custom_cfg.get("enabled", True):
+                continue
+            provider = CustomHttpProvider(custom_cfg, proxies=self.settings.proxies)
+            prio = int(custom_cfg.get("priority", 15))
+            if not provider.sources or lx_source in provider.sources:
+                native_entries.append((prio, idx, provider))
+            elif allow_fallback:
+                fallback_entries.append((prio, idx, provider))
+            idx += 1
 
-        if not self._registered_clients:
-            self._registered_clients = list(
-                dict.fromkeys([*LX_SOURCE_CLIENT_MAP.values(), *self.settings.fallback_clients])
-            )
+        native_entries.sort(key=lambda t: (t[0], t[1]))
+        fallback_entries.sort(key=lambda t: (t[0], t[1]))
+        return [p for _, _, p in native_entries] + [p for _, _, p in fallback_entries]
 
-    def _is_client_available(self, client_name: str) -> bool:
-        if not self._registered_clients:
-            return True
-        return client_name in self._registered_clients
-
-    def _build_client_cfg(self, client_name: str) -> dict[str, dict[str, Any]]:
-        cfg: dict[str, Any] = {
-            "search_size_per_source": self.settings.search_size_per_source,
-            "disable_print": True,
-        }
-        if client_name in self.settings.cookies_by_client:
-            cfg["default_cookies"] = self.settings.cookies_by_client[client_name]
-        if self.settings.proxies:
-            cfg["proxies"] = self.settings.proxies
-        return {client_name: cfg}
-
-    def _instantiate_client(self, client_name: str) -> Any:
-        if self._musicdl_mod is None:
-            raise RuntimeError("musicdl is not installed or failed to import")
-
-        music_client_cls = getattr(self._musicdl_mod, "MusicClient", None)
-        if music_client_cls is None:
-            raise RuntimeError("musicdl.MusicClient not found")
-
-        init_cfg = self._build_client_cfg(client_name)
-        try:
-            sig = inspect.signature(music_client_cls.__init__)
-            params = sig.parameters
-            kwargs: dict[str, Any] = {"music_sources": [client_name]}
-            if "init_music_clients_cfg" in params:
-                kwargs["init_music_clients_cfg"] = init_cfg
-            if "disable_print" in params:
-                kwargs["disable_print"] = True
-            return music_client_cls(**kwargs)
-        except TypeError:
-            pass
-
-        try:
-            return music_client_cls(
-                music_sources=[client_name],
-                init_music_clients_cfg={client_name: {"search_size_per_source": self.settings.search_size_per_source}},
-            )
-        except TypeError:
-            return music_client_cls(music_sources=[client_name])
-
-    def _search_single_client(self, client_name: str, keyword: str) -> list[dict[str, Any]]:
-        if not keyword:
-            return []
-        try:
-            client = self._instantiate_client(client_name)
-            try:
-                raw_results = client.search(keyword=keyword)
-            except TypeError:
-                raw_results = client.search(keyword)
-        except Exception as exc:
-            logger.warning("musicdl search failed for client=%s keyword=%r: %s", client_name, keyword, exc)
-            return []
-
-        items: list[Any] = []
-        if isinstance(raw_results, dict):
-            for source_items in raw_results.values():
-                if isinstance(source_items, list):
-                    items.extend(source_items)
-        elif isinstance(raw_results, list):
-            items.extend(raw_results)
-
-        candidates: list[dict[str, Any]] = []
-        for item in items:
-            cand = extract_candidate(item, default_source=client_name)
-            if cand is not None:
-                candidates.append(cand)
-        return candidates
-
-    def _search_with_timeout(
+    def _apply_override(
         self,
-        client_name: str,
-        keyword: str,
-        timeout_s: float,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Run a single client search with a hard wall-clock timeout without blocking on slow threads."""
-        if timeout_s <= 0:
-            return [], True
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="musicdl-pri")
-        fut = pool.submit(self._search_single_client, client_name, keyword)
-        try:
-            result = fut.result(timeout=timeout_s)
-            pool.shutdown(wait=False)
-            return result, False
-        except concurrent.futures.TimeoutError:
-            logger.info("Primary search timed out after %.1fs for client=%s keyword=%r", timeout_s, client_name, keyword)
-            pool.shutdown(wait=False, cancel_futures=True)
-            return [], True
-        except Exception as exc:
-            logger.warning("Primary search errored for client=%s: %s", client_name, exc)
-            pool.shutdown(wait=False, cancel_futures=True)
-            return [], False
+        override: dict[str, Any],
+        *,
+        name: str,
+        singer: str,
+        base_url: str,
+    ) -> Optional[ProviderResult]:
+        mode = override.get("mode", "")
+        value = str(override.get("value", "") or "").strip()
+
+        if mode == "url" and value.startswith(("http://", "https://")):
+            return ProviderResult(
+                url=value,
+                provider="override:url",
+                matched_name=name or override.get("match_name", ""),
+                matched_singer=singer or override.get("match_singer", ""),
+                ext="",
+                score=200.0,
+                fallback_used=False,
+            )
+
+        if mode == "local_file" and value:
+            safe_path = resolve_safe_media_path(self.settings.local_music_dir, value)
+            if safe_path is not None:
+                url = build_media_url(value, base_url=base_url, api_key=self.settings.api_key)
+                return ProviderResult(
+                    url=url,
+                    provider="override:local_file",
+                    matched_name=name or safe_path.stem,
+                    matched_singer=singer,
+                    ext=safe_path.suffix.lower().lstrip("."),
+                    score=200.0,
+                    fallback_used=False,
+                )
+
+        return None
 
     def resolve(
         self,
@@ -218,8 +195,10 @@ class MusicDLResolver:
         interval: str = "",
         quality: str = "320k",
         allow_fallback: Optional[bool] = None,
+        base_url: str = "",
     ) -> dict[str, Any]:
-        """Synchronously resolve a playable audio URL with 3.5s hedged primary + parallel fallback racing."""
+        """Synchronously resolve a playable audio URL through the ordered self-owned pipeline."""
+        t0 = time.monotonic()
         lx_source = (source or "").strip().lower()
         song_id = (song_id or "").strip()
         name = (name or "").strip()
@@ -230,171 +209,92 @@ class MusicDLResolver:
         if not song_id and not name:
             raise ValueError("Either 'id' or 'name' must be provided")
 
-        cache_key = (lx_source, song_id, name, singer, quality, use_fallback)
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        expected_duration_s = parse_duration_seconds(interval)
-        clean_keyword = build_clean_search_keyword(name, singer) if name else song_id
-        clean_name_only = build_clean_search_keyword(name, "") if name else ""
-        primary_client = LX_SOURCE_CLIENT_MAP.get(lx_source)
-
-        deadline = time.monotonic() + self.settings.request_timeout_seconds
-        tried_clients: set[str] = set()
-        best_overall: Optional[dict[str, Any]] = None
-
-        def _score_list(candidates: list[dict[str, Any]], client_name: str) -> Optional[dict[str, Any]]:
-            is_primary = bool(primary_client and client_name == primary_client)
-            return pick_best_candidate(
-                candidates,
-                expected_id=song_id if is_primary else "",
-                expected_name=name,
-                expected_singer=singer,
-                expected_duration_s=expected_duration_s,
-                is_same_platform=is_primary,
-                requested_quality=quality,
-                min_score=self.settings.min_match_score,
+        def _record_success(res_dict: dict[str, Any]) -> dict[str, Any]:
+            self.store.add_history(
+                {
+                    "source": lx_source,
+                    "id": song_id,
+                    "name": name,
+                    "singer": singer,
+                    "quality": quality,
+                    "status": "ok",
+                    "provider": res_dict.get("matched_source", ""),
+                    "matched_name": res_dict.get("matched_name", ""),
+                    "ext": res_dict.get("ext", ""),
+                    "fallback_used": bool(res_dict.get("fallback_used")),
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "error": "",
+                }
             )
+            return res_dict
 
-        primary_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
-        primary_fut: Optional[concurrent.futures.Future[list[dict[str, Any]]]] = None
-        try:
-            # Step 1: Launch primary platform and wait up to hedge_delay_seconds (3.5s)
-            if primary_client and self._is_client_available(primary_client):
-                tried_clients.add(primary_client)
-                primary_pool = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=1,
-                    thread_name_prefix="musicdl-pri",
-                )
-                primary_fut = primary_pool.submit(self._search_single_client, primary_client, clean_keyword)
+        # Step 1: Check manual single-track overrides first (always live, never stale)
+        override = self.store.match_override(source=lx_source, song_id=song_id, name=name, singer=singer)
+        clean_keyword = build_clean_search_keyword(name, singer) if name else song_id
+        if override is not None:
+            if override.get("mode") == "keyword":
+                clean_keyword = str(override.get("value", "") or clean_keyword).strip()
+            else:
+                direct_override = self._apply_override(override, name=name, singer=singer, base_url=base_url)
+                if direct_override is not None:
+                    return _record_success(direct_override.to_dict())
 
-                remaining = max(0.5, deadline - time.monotonic())
-                wait_limit = (
-                    min(self.settings.hedge_delay_seconds, remaining)
-                    if (use_fallback and name)
-                    else min(self.settings.primary_timeout_seconds, remaining)
-                )
-                done, _ = concurrent.futures.wait([primary_fut], timeout=wait_limit)
+        # Step 2: Check TTL cache (skip cache when keyword override is active)
+        cache_key = (lx_source, song_id, name, singer, quality, use_fallback, base_url)
+        if override is None:
+            cached = self.cache.get(cache_key)
+            if cached is not None:
+                return _record_success(cached)
 
-                if primary_fut in done:
-                    try:
-                        pri_candidates = primary_fut.result()
-                    except Exception as exc:
-                        logger.warning("Primary client=%s failed: %s", primary_client, exc)
-                        pri_candidates = []
-                    primary_fut = None
-                    best_pri = _score_list(pri_candidates, primary_client)
+        # Step 3: Ordered provider pipeline
+        deadline = time.monotonic() + self.settings.request_timeout_seconds
+        query = TrackQuery(
+            source=lx_source,
+            song_id=song_id,
+            name=name,
+            singer=singer,
+            album=album,
+            interval=interval,
+            quality=quality,
+            clean_keyword=clean_keyword,
+            base_url=base_url,
+            api_key=self.settings.api_key,
+            allow_fallback=use_fallback,
+            cookie=self.store.get_cookie_for_source(lx_source),
+            deadline=deadline,
+        )
 
-                    # Secondary search with song name only if fallback is disabled and primary returned empty fast
-                    if (
-                        best_pri is None
-                        and not pri_candidates
-                        and not use_fallback
-                        and clean_name_only
-                        and clean_name_only != clean_keyword
-                        and (deadline - time.monotonic()) > 2.0
-                    ):
-                        more_candidates, _ = self._search_with_timeout(
-                            primary_client,
-                            clean_name_only,
-                            min(self.settings.primary_timeout_seconds, deadline - time.monotonic()),
-                        )
-                        best_pri = _score_list(more_candidates, primary_client)
+        for provider in self._ordered_providers(lx_source, allow_fallback=use_fallback):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                res = provider.resolve(query)
+            except Exception as exc:
+                logger.warning("Provider %s failed: %s", provider.id, exc)
+                res = None
+            if res is not None:
+                res_dict = res.to_dict()
+                if override is None:
+                    self.cache.set(cache_key, res_dict)
+                return _record_success(res_dict)
 
-                    if best_pri is not None:
-                        if best_pri["_score"] >= HIGH_CONFIDENCE_SCORE:
-                            result = self._format_result(best_pri, fallback_used=False)
-                            self.cache.set(cache_key, result)
-                            return result
-                        best_overall = best_pri
-
-            # Step 2: Staggered parallel fallback racing (4 clients per batch + still-running primary_fut)
-            if use_fallback and name:
-                fallback_queue = [
-                    c for c in self.settings.fallback_clients
-                    if c not in tried_clients and self._is_client_available(c)
-                ]
-                batch_size = 4
-                for i in range(0, len(fallback_queue), batch_size):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.5:
-                        logger.info("Deadline reached during fallback resolution for %r", clean_keyword)
-                        break
-
-                    batch = fallback_queue[i : i + batch_size]
-                    for c in batch:
-                        tried_clients.add(c)
-
-                    batch_timeout = min(9.0, remaining)
-                    batch_pool = concurrent.futures.ThreadPoolExecutor(
-                        max_workers=len(batch),
-                        thread_name_prefix="musicdl-fb",
-                    )
-                    active_futures: dict[concurrent.futures.Future[list[dict[str, Any]]], str] = {
-                        batch_pool.submit(self._search_single_client, c, clean_keyword): c
-                        for c in batch
-                    }
-                    if primary_fut is not None and primary_client:
-                        active_futures[primary_fut] = primary_client
-
-                    early_winner: Optional[dict[str, Any]] = None
-                    early_winner_is_fb = True
-                    try:
-                        for fut in concurrent.futures.as_completed(list(active_futures.keys()), timeout=batch_timeout):
-                            client_name = active_futures[fut]
-                            if fut is primary_fut:
-                                primary_fut = None
-                            try:
-                                candidates = fut.result()
-                            except Exception as exc:
-                                logger.warning("Client=%s raised: %s", client_name, exc)
-                                continue
-
-                            best_cand = _score_list(candidates, client_name)
-                            if best_cand is None:
-                                continue
-
-                            is_fb = not (primary_client and client_name == primary_client)
-                            if best_cand["_score"] >= HIGH_CONFIDENCE_SCORE:
-                                early_winner = best_cand
-                                early_winner_is_fb = is_fb
-                                break
-
-                            if best_overall is None or best_cand["_score"] > best_overall["_score"]:
-                                best_overall = best_cand
-                    except concurrent.futures.TimeoutError:
-                        logger.info("Fallback batch %s timed out after %.1fs", batch, batch_timeout)
-                    finally:
-                        batch_pool.shutdown(wait=False, cancel_futures=True)
-
-                    if early_winner is not None:
-                        result = self._format_result(early_winner, fallback_used=early_winner_is_fb)
-                        self.cache.set(cache_key, result)
-                        return result
-        finally:
-            if primary_pool is not None:
-                primary_pool.shutdown(wait=False, cancel_futures=True)
-
-        if best_overall is not None:
-            is_fb = bool(primary_client is None or best_overall.get("source") != primary_client)
-            result = self._format_result(best_overall, fallback_used=is_fb)
-            self.cache.set(cache_key, result)
-            return result
-
+        self.store.add_history(
+            {
+                "source": lx_source,
+                "id": song_id,
+                "name": name,
+                "singer": singer,
+                "quality": quality,
+                "status": "fail",
+                "provider": "",
+                "matched_name": "",
+                "ext": "",
+                "fallback_used": False,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "error": "No playable audio URL found",
+            }
+        )
         raise LookupError(f"No playable audio URL found for source={lx_source!r} name={name!r} id={song_id!r}")
-
-    @staticmethod
-    def _format_result(candidate: dict[str, Any], *, fallback_used: bool) -> dict[str, Any]:
-        return {
-            "url": candidate["download_url"],
-            "matched_source": candidate.get("source", ""),
-            "matched_name": candidate.get("song_name", ""),
-            "matched_singer": candidate.get("singers", ""),
-            "ext": candidate.get("ext", ""),
-            "fallback_used": fallback_used,
-            "score": candidate.get("_score", 0.0),
-        }
 
     async def resolve_async(
         self,
@@ -408,6 +308,7 @@ class MusicDLResolver:
         interval: str = "",
         quality: str = "320k",
         allow_fallback: Optional[bool] = None,
+        base_url: str = "",
     ) -> dict[str, Any]:
         """Async wrapper with in-flight request deduplication."""
         lx_source = (source or "").strip().lower()
@@ -420,18 +321,14 @@ class MusicDLResolver:
         if not song_id_s and not name_s:
             raise ValueError("Either 'id' or 'name' must be provided")
 
-        cache_key = (lx_source, song_id_s, name_s, singer_s, quality_s, use_fallback)
-        cached = self.cache.get(cache_key)
-        if cached is not None:
-            return cached
-
+        dedup_key = (lx_source, song_id_s, name_s, singer_s, quality_s, use_fallback, base_url)
         loop = asyncio.get_running_loop()
         is_owner = False
         async with self._inflight_lock:
-            fut = self._inflight.get(cache_key)
+            fut = self._inflight.get(dedup_key)
             if fut is None:
                 fut = loop.create_future()
-                self._inflight[cache_key] = fut
+                self._inflight[dedup_key] = fut
                 is_owner = True
 
         if not is_owner:
@@ -450,6 +347,7 @@ class MusicDLResolver:
                         interval=interval,
                         quality=quality_s,
                         allow_fallback=use_fallback,
+                        base_url=base_url,
                     ),
                 ),
                 timeout=self.settings.request_timeout_seconds + 2.0,
@@ -463,5 +361,25 @@ class MusicDLResolver:
             raise
         finally:
             async with self._inflight_lock:
-                if self._inflight.get(cache_key) is fut:
-                    self._inflight.pop(cache_key, None)
+                if self._inflight.get(dedup_key) is fut:
+                    self._inflight.pop(dedup_key, None)
+
+    def run_health_checks(self) -> list[dict[str, Any]]:
+        """Run concurrent health checks on all built-in and custom providers."""
+        providers_to_check: list[BaseProvider] = list(self._builtin_map.values())
+        for custom_cfg in self.store.get_custom_providers():
+            providers_to_check.append(CustomHttpProvider(custom_cfg, proxies=self.settings.proxies))
+
+        results: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(providers_to_check)))) as pool:
+            futs = [pool.submit(p.health_check) for p in providers_to_check]
+            for fut in futs:
+                try:
+                    results.append(fut.result(timeout=10.0))
+                except Exception as exc:
+                    results.append({"id": "unknown", "name": "unknown", "ok": False, "latency_ms": 0, "detail": str(exc)})
+        return results
+
+
+# Backward-compatible alias
+MusicDLResolver = PipelineResolver
